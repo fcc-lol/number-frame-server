@@ -1,6 +1,5 @@
 import express from "express";
-import OpenAI from "openai";
-import { zodTextFormat } from "openai/helpers/zod";
+import { askClaude } from "./claude.js";
 import { z } from "zod";
 import dotenv from "dotenv";
 import cors from "cors";
@@ -41,9 +40,6 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.use(express.json());
 
-// Initialize OpenAI
-const openai = new OpenAI();
-
 // Helper function to process a question and broadcast the result
 async function processQuestionLogic(question) {
   if (!question) {
@@ -68,8 +64,8 @@ async function processQuestionLogic(question) {
       numberFromLibrary = matchingEntry.number;
     }
   } catch (err) {
-    // Library file doesn't exist or is invalid, proceed with GPT
-    console.log("Library file not found or invalid, proceeding with GPT");
+    // Library file doesn't exist or is invalid, ask Claude
+    console.log("Library file not found or invalid, asking Claude");
   }
 
   let constrainedNumber;
@@ -80,33 +76,22 @@ async function processQuestionLogic(question) {
     constrainedNumber = enforceMaxDigits(numberFromLibrary);
     numberSource = "library";
   } else {
-    // Proceed with GPT as fallback
-    const response = await openai.responses.parse({
-      model: "gpt-4.1-nano",
-      input: [
-        {
-          role: "system",
-          content: `Respond with a number that is an answer to the question. CRITICAL CONSTRAINT: The number MUST be between -9999 and 9999 (4 digits maximum). If the actual answer would be larger, provide a rounded, scaled, or modified version that fits within this range. For years, use the last 4 digits. For large quantities, use thousands or abbreviated forms. The current year is ${new Date().getFullYear()}. `
-        },
-        {
-          role: "user",
-          content: question
-        }
-      ],
-      text: {
-        format: zodTextFormat(NumberResponse, "number_response")
-      }
-    });
-
-    const numberResult = response.output_parsed;
+    // Ask Claude as a fallback
+    const numberResult = NumberResponse.parse(
+      await askClaude({
+        system: `Respond with a number that is an answer to the question. CRITICAL CONSTRAINT: The number MUST be between -9999 and 9999 (4 digits maximum). If the actual answer would be larger, provide a rounded, scaled, or modified version that fits within this range. For years, use the last 4 digits. For large quantities, use thousands or abbreviated forms. The current year is ${new Date().getFullYear()}. `,
+        prompt: question,
+        schema: numberSchema
+      })
+    );
 
     // Apply additional constraint enforcement as backup
     constrainedNumber = enforceMaxDigits(numberResult.number);
-    numberSource = "gpt";
+    numberSource = "claude";
   }
 
-  // If this was a new question (answered by GPT), add it to the library (if under limit)
-  if (numberSource === "gpt") {
+  // If this was a new question (answered by Claude), add it to the library (if under limit)
+  if (numberSource === "claude") {
     try {
       const libraryFilepath = path.join(process.cwd(), "data", "library.json");
       let existingLibrary = [];
@@ -215,22 +200,17 @@ const enforceMaxDigits = (num) => {
   return intNum;
 };
 
-// Define schema for number extraction with 4-digit constraint. Schemas sent to
-// OpenAI can't contain transforms, so enforceMaxDigits runs on the results.
-const NumberResponse = z.object({
-  number: z
-    .number()
-    .refine((val) => Math.abs(val) <= 9999, {
-      message: "Number must be 4 digits or less"
-    })
-});
+// The answers asked of Claude, and the checks on what comes back.
+// enforceMaxDigits then makes sure every number fits the frame.
+const NumberResponse = z.object({ number: z.number() });
 
-// Define schema for suggested questions
-const QuestionsResponse = z.object({
-  questions: z.array(z.string()).length(25)
-});
+const numberSchema = {
+  type: "object",
+  properties: { number: { type: "number" } },
+  required: ["number"],
+  additionalProperties: false
+};
 
-// Define schema for Q&A pairs
 const QAPairsResponse = z.object({
   qaPairs: z
     .array(
@@ -239,8 +219,28 @@ const QAPairsResponse = z.object({
         number: z.number()
       })
     )
-    .length(25)
+    .min(1)
 });
+
+const qaPairsSchema = {
+  type: "object",
+  properties: {
+    qaPairs: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          question: { type: "string" },
+          number: { type: "number" }
+        },
+        required: ["question", "number"],
+        additionalProperties: false
+      }
+    }
+  },
+  required: ["qaPairs"],
+  additionalProperties: false
+};
 
 app.get("/update-suggested-questions-library", async (req, res) => {
   try {
@@ -262,26 +262,14 @@ app.get("/update-suggested-questions-library", async (req, res) => {
       });
     }
 
-    const response = await openai.responses.parse({
-      model: "gpt-4.1-nano",
-      input: [
-        {
-          role: "system",
-          content: `Generate exactly 25 esoteric and strange questions with their numerical answers. Include questions about history, nature, science, geography, art, and math. CRITICAL CONSTRAINT: Each number MUST be between -9999 and 9999 (4 digits maximum). If the actual number would be larger, provide a rounded, scaled, or modified version that fits within this range. For years, use the last 4 digits. For large quantities, use thousands or abbreviated forms. The current year is ${new Date().getFullYear()}. Return both the question and its numerical answer for each pair.`
-        },
-        {
-          role: "user",
-          content:
-            "Generate 25 creative question and number pairs where each number fits within 4 digits (-9999 to 9999). Be inventive and think outside the box."
-        }
-      ],
-      temperature: 0.9,
-      text: {
-        format: zodTextFormat(QAPairsResponse, "qa_pairs_response")
-      }
-    });
-
-    const qaPairsResult = response.output_parsed;
+    const qaPairsResult = QAPairsResponse.parse(
+      await askClaude({
+        system: `Generate exactly 25 esoteric and strange questions with their numerical answers. Include questions about history, nature, science, geography, art, and math. CRITICAL CONSTRAINT: Each number MUST be between -9999 and 9999 (4 digits maximum). If the actual number would be larger, provide a rounded, scaled, or modified version that fits within this range. For years, use the last 4 digits. For large quantities, use thousands or abbreviated forms. The current year is ${new Date().getFullYear()}. Return both the question and its numerical answer for each pair.`,
+        prompt:
+          "Generate 25 creative question and number pairs where each number fits within 4 digits (-9999 to 9999). Be inventive and think outside the box.",
+        schema: qaPairsSchema
+      })
+    );
 
     // Clean up questions and ensure numbers are within constraints
     const cleanedQAPairs = qaPairsResult.qaPairs
