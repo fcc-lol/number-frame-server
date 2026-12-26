@@ -215,14 +215,14 @@ const enforceMaxDigits = (num) => {
   return intNum;
 };
 
-// Define schema for number extraction with 4-digit constraint
+// Define schema for number extraction with 4-digit constraint. Schemas sent to
+// OpenAI can't contain transforms, so enforceMaxDigits runs on the results.
 const NumberResponse = z.object({
   number: z
     .number()
     .refine((val) => Math.abs(val) <= 9999, {
       message: "Number must be 4 digits or less"
     })
-    .transform(enforceMaxDigits)
 });
 
 // Define schema for suggested questions
@@ -236,7 +236,7 @@ const QAPairsResponse = z.object({
     .array(
       z.object({
         question: z.string(),
-        number: z.number().transform(enforceMaxDigits)
+        number: z.number()
       })
     )
     .length(25)
